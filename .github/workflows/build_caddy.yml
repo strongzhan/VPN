@@ -5,41 +5,86 @@ on:
     - cron: '0 0 1 * *'  # 每月1号 00:00（UTC）触发
   workflow_dispatch:     # 允许手动触发
 
+permissions: {}
+
+env:
+  XCADDY_VERSION: v0.4.5
+  CADDY_VERSION: v2.10.2
+  FORWARDPROXY_VERSION: v0.0.0-20200604204603-6d55a0ffa9c7
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      release_tag: ${{ steps.metadata.outputs.release_tag }}
+      release_name: ${{ steps.metadata.outputs.release_name }}
+      archive_name: ${{ steps.metadata.outputs.archive_name }}
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+    - name: Set release metadata
+      id: metadata
+      run: |
+        DATE=$(date +'%Y-%m-%d')
+        VERSION="v-monthly-${DATE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        echo "release_tag=${VERSION}" >> "$GITHUB_OUTPUT"
+        echo "release_name=Monthly Build (${DATE})" >> "$GITHUB_OUTPUT"
+        echo "archive_name=caddy-${VERSION}.tar.gz" >> "$GITHUB_OUTPUT"
 
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
       with:
-        go-version: '1.21'
+        go-version: '1.24.9'
+        check-latest: false
 
     - name: Install xcaddy
-      run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+      run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION}
 
     - name: Build Caddy with plugins
       run: |
-        DATE=$(date +'%Y-%m-%d')
-        VERSION="v-monthly"
-        xcaddy build \
-          --with github.com/caddyserver/forwardproxy
+        xcaddy build "${CADDY_VERSION}" \
+          --with "github.com/caddyserver/forwardproxy@${FORWARDPROXY_VERSION}"
         mkdir -p dist
-        tar -czvf dist/caddy-${VERSION}.tar.gz caddy
-        echo "RELEASE_TAG=${VERSION}" >> $GITHUB_ENV
-        echo "RELEASE_NAME=Monthly Build (${DATE})" >> $GITHUB_ENV
+        tar -czf "dist/${{ steps.metadata.outputs.archive_name }}" caddy
+        cd dist
+        sha256sum "${{ steps.metadata.outputs.archive_name }}" > \
+          "${{ steps.metadata.outputs.archive_name }}.sha256"
 
-    - name: Create or Update GitHub Release
-      uses: softprops/action-gh-release@v2
+    - name: Upload release artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        tag_name: ${{ env.RELEASE_TAG }}
-        name: ${{ env.RELEASE_NAME }}
-        files: dist/*.tar.gz
+        name: caddy-release
+        path: dist/
+        if-no-files-found: error
+        retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download release artifact
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: caddy-release
+        path: dist
+
+    - name: Verify release checksum
+      working-directory: dist
+      run: sha256sum --check "${{ needs.build.outputs.archive_name }}.sha256"
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8 # v2.3.2
+      with:
+        tag_name: ${{ needs.build.outputs.release_tag }}
+        name: ${{ needs.build.outputs.release_name }}
+        files: |
+          dist/${{ needs.build.outputs.archive_name }}
+          dist/${{ needs.build.outputs.archive_name }}.sha256
+        fail_on_unmatched_files: true
         draft: false
         prerelease: false
-        update_release: true  # 自动更新已有 Release（覆盖上传）
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
