@@ -11,7 +11,8 @@ fi
 # 全局变量定义
 SERVER_IP=""
 LOG_FILE="/var/log/reality_install.log"
-BACKUP_DIR="/tmp/reality_backup_$(date +%s)"
+BACKUP_DIR=""
+XRAY_CONFIG_GROUP="root"
 
 # 创建日志目录
 mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
@@ -19,6 +20,14 @@ touch "$LOG_FILE" 2>/dev/null || {
     echo "无法创建日志文件，将只在屏幕显示输出"
     LOG_FILE=""
 }
+
+# 日志可能包含安装细节，仅允许root读取
+if [[ -n "$LOG_FILE" ]]; then
+    if ! chown root:root "$LOG_FILE" 2>/dev/null || ! chmod 600 "$LOG_FILE" 2>/dev/null; then
+        echo "无法保护日志文件，将只在屏幕显示输出"
+        LOG_FILE=""
+    fi
+fi
 
 # 颜色输出函数 - 带日志
 print_red() {
@@ -255,6 +264,9 @@ get_server_ip_silent() {
 
 # 生成UUID
 generate_uuid() {
+    # 凭据生成期间使用最严格的默认文件权限
+    umask 077
+
     local uuid=""
     if [[ -r /proc/sys/kernel/random/uuid ]]; then
         uuid=$(cat /proc/sys/kernel/random/uuid)
@@ -279,13 +291,17 @@ generate_uuid() {
 install_xray() { 
     log_info "开始安装系统依赖和Xray..."
     
-    # 创建备份目录
-    mkdir -p "$BACKUP_DIR"
+    # 在不可预测且仅root可访问的目录中保存旧配置
+    BACKUP_DIR=$(mktemp -d /tmp/reality_backup.XXXXXX) || exit_with_error "无法创建安全的备份目录"
+    chmod 700 "$BACKUP_DIR" || exit_with_error "无法保护备份目录"
     
     # 备份现有的xray配置
     if [[ -f "/usr/local/etc/xray/config.json" ]]; then
         log_info "备份现有Xray配置..."
-        cp "/usr/local/etc/xray/config.json" "$BACKUP_DIR/config.json.backup"
+        if ! cp "/usr/local/etc/xray/config.json" "$BACKUP_DIR/config.json.backup" || \
+           ! chmod 600 "$BACKUP_DIR/config.json.backup"; then
+            exit_with_error "无法安全备份现有Xray配置"
+        fi
     fi
     
     # 更新包列表
@@ -399,6 +415,9 @@ install_xray() {
 # 生成密钥对
 generate_keys() {
     log_info "生成Reality密钥对..."
+
+    # 确保任何凭据相关文件默认仅root可读
+    umask 077
     
     # 验证xray是否可用
     if [[ ! -f "/usr/local/bin/xray" ]] || [[ ! -x "/usr/local/bin/xray" ]]; then
@@ -450,13 +469,8 @@ generate_keys() {
     
     # 验证提取的密钥
     if [[ -z "$RE_PRIVATE_KEY" || -z "$RE_PUBLIC_KEY" ]]; then
-        print_red "密钥解析失败。原始输出:"
-        echo "================================"
-        echo "$raw"
-        echo "================================"
-        print_red "提取的私钥: '$RE_PRIVATE_KEY'"
-        print_red "提取的公钥: '$RE_PUBLIC_KEY'"
-        print_red "注意: 公钥首先使用Password字段，然后是Public字段"
+        [[ -z "$RE_PRIVATE_KEY" ]] && print_red "未能提取Reality私钥"
+        [[ -z "$RE_PUBLIC_KEY" ]] && print_red "未能提取Reality公钥"
         exit_with_error "无法正确解析生成的密钥"
     fi
     
@@ -471,17 +485,57 @@ generate_keys() {
     fi
     
     print_green "密钥生成成功"
-    log_info "私钥: ${RE_PRIVATE_KEY:0:10}..."
-    log_info "公钥 (来源: $(echo "$raw" | grep -q "Password" && echo "Password字段" || echo "Public字段")): ${RE_PUBLIC_KEY:0:10}..."
+}
+
+# 为systemd服务创建专用配置读取组
+configure_xray_file_access() {
+    XRAY_CONFIG_GROUP="root"
+
+    if [[ "$SERVICE_MANAGER" != "systemctl" ]]; then
+        return 0
+    fi
+
+    if ! getent group xray >/dev/null 2>&1; then
+        if ! command_exists groupadd || ! groupadd --system xray; then
+            exit_with_error "无法创建Xray配置读取组"
+        fi
+    fi
+
+    local override_dir="/etc/systemd/system/xray.service.d"
+    if ! mkdir -p "$override_dir" || \
+       ! chown root:root "$override_dir" || \
+       ! chmod 755 "$override_dir"; then
+        exit_with_error "无法创建Xray服务权限配置目录"
+    fi
+
+    if ! cat > "$override_dir/10-config-access.conf" <<'EOF'
+[Service]
+Group=xray
+EOF
+    then
+        exit_with_error "无法写入Xray服务权限配置"
+    fi
+    if ! chown root:root "$override_dir/10-config-access.conf" || \
+       ! chmod 644 "$override_dir/10-config-access.conf" || \
+       ! systemctl daemon-reload; then
+        exit_with_error "无法配置Xray服务读取受保护配置"
+    fi
+
+    XRAY_CONFIG_GROUP="xray"
 }
 
 # 配置Xray
 configure_xray() {
     log_info "配置Xray服务..."
+
+    configure_xray_file_access
     
-    # 确保配置目录存在
-    mkdir -p /usr/local/etc/xray
-    chmod 755 /usr/local/etc/xray
+    # 仅允许root和Xray服务组访问配置目录
+    if ! mkdir -p /usr/local/etc/xray || \
+       ! chown root:"$XRAY_CONFIG_GROUP" /usr/local/etc/xray || \
+       ! chmod 750 /usr/local/etc/xray; then
+        exit_with_error "无法保护Xray配置目录"
+    fi
     
     # 验证必要变量
     local required_vars=("PORT_NUMBER" "UUID" "SERVER_SNI" "RE_PRIVATE_KEY")
@@ -494,10 +548,11 @@ configure_xray() {
     # 创建配置
     log_info "生成Xray配置文件..."
     
-    # 先使用临时文件，然后移动到最终位置
-    local temp_config="/tmp/xray_config_$$.json"
+    # 在受保护目录中安全创建临时文件，然后原子替换最终配置
+    local temp_config
+    temp_config=$(mktemp /usr/local/etc/xray/config.json.XXXXXX) || exit_with_error "无法创建安全的Xray临时配置"
     
-cat > "$temp_config" <<EOF
+if ! cat > "$temp_config" <<EOF
 {
     "log": {
         "loglevel": "warning"
@@ -548,10 +603,18 @@ cat > "$temp_config" <<EOF
     ]    
 }
 EOF
+    then
+        rm -f "$temp_config"
+        exit_with_error "无法写入Xray临时配置"
+    fi
     
-    # 移动到最终位置
-    mv "$temp_config" /usr/local/etc/xray/config.json
-    chmod 644 /usr/local/etc/xray/config.json
+    # 服务器配置包含UUID和Reality私钥，仅root和服务组可读
+    if ! chown root:"$XRAY_CONFIG_GROUP" "$temp_config" || \
+       ! chmod 640 "$temp_config" || \
+       ! mv -f "$temp_config" /usr/local/etc/xray/config.json; then
+        rm -f "$temp_config"
+        exit_with_error "无法安全安装Xray配置"
+    fi
     
     # 测试配置
     log_info "验证Xray配置..."
@@ -628,8 +691,11 @@ generate_client_config() {
         exit_with_error "生成客户端配置时缺少必要参数"
     fi
     
-    # 生成客户端配置文件
-    cat > /usr/local/etc/xray/reclient.json <<EOF
+    # 客户端配置包含可复用UUID，仅root可读
+    local temp_client_config
+    temp_client_config=$(mktemp /usr/local/etc/xray/reclient.json.XXXXXX) || exit_with_error "无法创建安全的客户端临时配置"
+
+    if ! cat > "$temp_client_config" <<EOF
 {
 "配置参数": {
     "代理模式": "vless",
@@ -646,8 +712,17 @@ generate_client_config() {
 "连接链接": "vless://$UUID@$SERVER_IP:$PORT_NUMBER?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SERVER_SNI&fp=chrome&pbk=$RE_PUBLIC_KEY&sid=88&type=tcp&headerType=none#leibaoyun-Reality"
 }
 EOF
+    then
+        rm -f "$temp_client_config"
+        exit_with_error "无法写入客户端临时配置"
+    fi
     
-    chmod 644 /usr/local/etc/xray/reclient.json
+    if ! chown root:root "$temp_client_config" || \
+       ! chmod 600 "$temp_client_config" || \
+       ! mv -f "$temp_client_config" /usr/local/etc/xray/reclient.json; then
+        rm -f "$temp_client_config"
+        exit_with_error "无法安全安装客户端配置"
+    fi
     log_info "客户端配置已保存到: /usr/local/etc/xray/reclient.json"
 }
 
@@ -695,7 +770,7 @@ get_user_input() {
     
     # 生成UUID
     UUID=$(generate_uuid)
-    log_info "已生成UUID: $UUID"
+    log_info "已生成UUID"
     
     # 获取端口号
     local port_input
