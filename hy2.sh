@@ -8,6 +8,10 @@ YELLOW="\033[33m"
 CYAN="\033[36m"
 RESET="\033[0m"
 
+SERVER_ADDRESS=""
+SERVER_ENDPOINT=""
+CERT_PIN_SHA256=""
+
 if [[ $EUID -ne 0 ]]; then
     clear
     echo -e "${RED}Error: This script must be run as root!${RESET}" 1>&2
@@ -110,30 +114,161 @@ get_port() {
     fi
 }
 
-# 获取服务器IP
+# 验证IPv4地址
+is_valid_ipv4() {
+    local address="$1"
+    local octet
+    local -a octets
+
+    [[ "$address" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS='.' read -r -a octets <<< "$address"
+    for octet in "${octets[@]}"; do
+        if [[ ${#octet} -gt 1 && "$octet" == 0* ]] || (( 10#$octet > 255 )); then
+            return 1
+        fi
+    done
+}
+
+# 验证IPv6地址（不接受区域标识符或IPv4映射形式）
+is_valid_ipv6() {
+    local address="$1"
+    local left right remainder group
+    local group_count=0
+    local -a groups
+
+    [[ "$address" =~ ^[0-9a-fA-F:]+$ && "$address" == *:* ]] || return 1
+    [[ "$address" != *:::* ]] || return 1
+
+    if [[ "$address" == *::* ]]; then
+        remainder="${address#*::}"
+        [[ "$remainder" != *::* ]] || return 1
+        left="${address%%::*}"
+        right="$remainder"
+
+        if [[ -n "$left" ]]; then
+            IFS=':' read -r -a groups <<< "$left"
+            for group in "${groups[@]}"; do
+                [[ "$group" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                ((group_count++))
+            done
+        fi
+        if [[ -n "$right" ]]; then
+            IFS=':' read -r -a groups <<< "$right"
+            for group in "${groups[@]}"; do
+                [[ "$group" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+                ((group_count++))
+            done
+        fi
+        (( group_count < 8 ))
+        return
+    fi
+
+    [[ "$address" != :* && "$address" != *: ]] || return 1
+    IFS=':' read -r -a groups <<< "$address"
+    [[ ${#groups[@]} -eq 8 ]] || return 1
+    for group in "${groups[@]}"; do
+        [[ "$group" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+    done
+}
+
+is_valid_ip() {
+    is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
+}
+
+# 仅通过经过CA验证的HTTPS服务发现公网IP
 get_server_ip() {
-    local server_ip
-    server_ip=$(curl -s -4 --connect-timeout 10 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}')
-    if [[ -z "${server_ip}" ]]; then
-        server_ip=$(curl -s -6 --connect-timeout 10 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | awk -F "[=]" '{print $2}')
-    fi    
-    if [[ -z "${server_ip}" ]]; then
-        server_ip=$(curl -s --connect-timeout 10 ifconfig.me)
-    fi    
-    if [[ -z "${server_ip}" ]]; then
-        server_ip=$(curl -s --connect-timeout 10 ipinfo.io/ip)
-    fi    
-    if [[ -z "${server_ip}" ]]; then
-        echo "错误: 无法获取服务器IP地址"
+    local family source server_ip
+    local -a sources
+    local -a ipv4_sources=(
+        "https://api.ipify.org"
+        "https://ipinfo.io/ip"
+        "https://checkip.amazonaws.com"
+    )
+    local -a ipv6_sources=(
+        "https://api6.ipify.org"
+        "https://ipinfo.io/ip"
+        "https://icanhazip.com"
+    )
+
+    for family in -4 -6; do
+        if [[ "$family" == "-4" ]]; then
+            sources=("${ipv4_sources[@]}")
+        else
+            sources=("${ipv6_sources[@]}")
+        fi
+        for source in "${sources[@]}"; do
+            if server_ip=$(curl -fsS "$family" --proto '=https' --tlsv1.2 \
+                --connect-timeout 10 --max-time 15 "$source" 2>/dev/null); then
+                server_ip="${server_ip%$'\r'}"
+                if is_valid_ip "$server_ip"; then
+                    echo "$server_ip"
+                    return 0
+                fi
+            fi
+        done
+    done
+
+    echo "错误: 无法通过HTTPS获取有效的服务器IP地址" >&2
+    return 1
+}
+
+# 让操作者确认写入客户端配置的唯一服务器地址
+configure_server_address() {
+    local detected_address entered_address confirmation
+
+    if ! detected_address=$(get_server_ip); then
         exit 1
     fi
-    echo "${server_ip}"
+    echo "检测到服务器公网IP: $detected_address"
+    if ! read -r -p "按回车使用该地址，或输入正确的公网IP: " entered_address; then
+        echo "错误: 必须由操作者确认服务器地址"
+        exit 1
+    fi
+
+    SERVER_ADDRESS="${entered_address:-$detected_address}"
+    if ! is_valid_ip "$SERVER_ADDRESS"; then
+        echo "错误: 服务器地址必须是有效的IPv4或IPv6地址"
+        exit 1
+    fi
+
+    if ! read -r -p "确认客户端连接到 ${SERVER_ADDRESS}? [y/N]: " confirmation; then
+        echo "错误: 必须由操作者确认服务器地址"
+        exit 1
+    fi
+    if [[ ! "$confirmation" =~ ^[Yy]$ ]]; then
+        echo "已取消: 未确认服务器地址"
+        exit 1
+    fi
+
+    if [[ "$SERVER_ADDRESS" == *:* ]]; then
+        SERVER_ENDPOINT="[$SERVER_ADDRESS]"
+    else
+        SERVER_ENDPOINT="$SERVER_ADDRESS"
+    fi
+}
+
+# 计算客户端用于验证服务器证书的SHA-256指纹
+generate_certificate_pin() {
+    local fingerprint
+
+    if ! fingerprint=$(openssl x509 -in /etc/hysteria/server.crt \
+        -noout -fingerprint -sha256); then
+        echo "错误: 无法读取SSL证书指纹"
+        exit 1
+    fi
+    CERT_PIN_SHA256="${fingerprint#*=}"
+    if [[ ! "$CERT_PIN_SHA256" =~ ^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$ ]]; then
+        echo "错误: SSL证书指纹格式无效"
+        exit 1
+    fi
 }
 
 # 安装 Hysteria2
 install_hysteria2() {
     echo "开始安装依赖包..."
     install_packages
+    echo "获取并确认服务器地址..."
+    configure_server_address
     echo "生成随机密码..."
     generate_password
     echo "获取端口配置..."
@@ -153,6 +288,7 @@ install_hysteria2() {
         echo "错误: SSL证书生成失败"
         exit 1
     fi
+    generate_certificate_pin
     if id hysteria &> /dev/null; then
         chown hysteria:hysteria /etc/hysteria/server.key /etc/hysteria/server.crt
     fi
@@ -192,11 +328,11 @@ EOF
     fi
     cat > /etc/hysteria/hyclient.json << EOF
 {
-"server": "$(get_server_ip):${SERVER_PORT}",
+"server": "${SERVER_ENDPOINT}:${SERVER_PORT}",
 "auth": "${HYSTERIA_PASSWORD}",
 "tls": {
   "sni": "bing.com",
-  "insecure": true
+  "pinSHA256": "${CERT_PIN_SHA256}"
 },
 "quic": {
   "initStreamReceiveWindow": 26843545,
@@ -231,20 +367,19 @@ check_service_status() {
 
 # 输出客户端配置
 show_client_config() {
-    local server_ip
-    server_ip=$(get_server_ip)
-    local connection_link="${HYSTERIA_PASSWORD}@${server_ip}:${SERVER_PORT}/?insecure=1&sni=bing.com#leibaoyun-hy2"
+    local connection_link="${HYSTERIA_PASSWORD}@${SERVER_ENDPOINT}:${SERVER_PORT}/?sni=bing.com&pinSHA256=${CERT_PIN_SHA256}#leibaoyun-hy2"
 
     echo
     echo -e "${GREEN}===== Hysteria2 安装完成 =====${RESET}"
     echo
     echo -e "${CYAN}=========== 配置参数 =============${RESET}"
-    echo -e "服务器地址: ${YELLOW}${server_ip}${RESET}"
+    echo -e "服务器地址: ${YELLOW}${SERVER_ADDRESS}${RESET}"
     echo -e "端口: ${YELLOW}${SERVER_PORT}${RESET}"
     echo -e "密码: ${YELLOW}${HYSTERIA_PASSWORD}${RESET}"
     echo -e "SNI: ${YELLOW}bing.com${RESET}"
     echo -e "传输协议: ${YELLOW}QUIC over TLS${RESET}"
-    echo -e "跳过证书验证: ${YELLOW}true${RESET}"
+    echo -e "证书验证: ${YELLOW}SHA-256 指纹固定${RESET}"
+    echo -e "证书指纹: ${YELLOW}${CERT_PIN_SHA256}${RESET}"
     echo -e "${CYAN}==================================${RESET}"
     echo
     echo -e "${CYAN}连接链接:${RESET}"
