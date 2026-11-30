@@ -12,6 +12,7 @@ fi
 SERVER_IP=""
 LOG_FILE="/var/log/reality_install.log"
 BACKUP_DIR="/tmp/reality_backup_$(date +%s)"
+XRAY_INSTALL_DIR=""
 
 # 创建日志目录
 mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
@@ -68,6 +69,14 @@ exit_with_error() {
     exit 1
 }
 
+# 清理Xray安装脚本的私有临时目录
+cleanup_xray_installer() {
+    if [[ "$XRAY_INSTALL_DIR" =~ ^/tmp/reality-xray\.[A-Za-z0-9]{10}$ ]]; then
+        rm -rf -- "$XRAY_INSTALL_DIR"
+    fi
+    XRAY_INSTALL_DIR=""
+}
+
 # 清理函数
 cleanup_on_error() {
     log_info "执行错误清理..."
@@ -76,7 +85,7 @@ cleanup_on_error() {
     elif command_exists service; then
         service xray stop 2>/dev/null || true
     fi
-    rm -f /tmp/xray-install.sh
+    cleanup_xray_installer
     log_info "错误清理完成"
 }
 
@@ -350,23 +359,40 @@ install_xray() {
     # 安装Xray
     log_info "下载并安装Xray..."
     local install_script_url="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
-    local script_path="/tmp/xray-install.sh"
+    local script_path=""
+
+    # 在root独占的随机目录中创建安装脚本，避免共享/tmp中的路径替换竞态
+    if ! XRAY_INSTALL_DIR=$(mktemp -d /tmp/reality-xray.XXXXXXXXXX); then
+        exit_with_error "无法创建Xray安装脚本临时目录"
+    fi
+    if ! chmod 700 "$XRAY_INSTALL_DIR" ||
+       [[ ! -d "$XRAY_INSTALL_DIR" ]] || [[ -L "$XRAY_INSTALL_DIR" ]] ||
+       [[ ! -O "$XRAY_INSTALL_DIR" ]] ||
+       [[ "$(stat -c '%a' "$XRAY_INSTALL_DIR" 2>/dev/null)" != "700" ]]; then
+        exit_with_error "Xray安装脚本临时目录不安全"
+    fi
+    if ! script_path=$(mktemp "$XRAY_INSTALL_DIR/install-release.XXXXXXXXXX") ||
+       ! chmod 600 "$script_path"; then
+        exit_with_error "无法创建Xray安装脚本临时文件"
+    fi
     
     # 下载安装脚本带重试机制
     retry_count=0
     while [[ $retry_count -lt 3 ]]; do
         log_info "下载Xray安装脚本 (尝试 $((retry_count + 1))/3)..."
-        if curl -L --connect-timeout 30 --max-time 300 --retry 2 --retry-delay 5 "$install_script_url" -o "$script_path"; then
+        if curl --fail --location --connect-timeout 30 --max-time 300 --retry 2 --retry-delay 5 "$install_script_url" --output "$script_path"; then
             # 验证脚本下载是否正确
-            if [[ -s "$script_path" ]] && head -1 "$script_path" | grep -q "#!/"; then
-                chmod +x "$script_path"
+            if [[ -s "$script_path" ]] && [[ -f "$script_path" ]] &&
+               [[ ! -L "$script_path" ]] && [[ -O "$script_path" ]] &&
+               [[ "$(stat -c '%a' "$script_path" 2>/dev/null)" == "600" ]] &&
+               head -1 "$script_path" | grep -q '^#!' && bash -n "$script_path"; then
                 break
             else
                 log_info "下载的脚本文件已损坏"
             fi
         fi
         retry_count=$((retry_count + 1))
-        rm -f "$script_path"
+        : > "$script_path"
         sleep 5
     done
     
@@ -374,6 +400,16 @@ install_xray() {
         exit_with_error "下载Xray安装脚本失败"
     fi
     
+    # 执行前再次确认只有当前root用户能够替换已验证的脚本
+    if [[ ! -d "$XRAY_INSTALL_DIR" ]] || [[ -L "$XRAY_INSTALL_DIR" ]] ||
+       [[ ! -O "$XRAY_INSTALL_DIR" ]] ||
+       [[ "$(stat -c '%a' "$XRAY_INSTALL_DIR" 2>/dev/null)" != "700" ]] ||
+       [[ ! -f "$script_path" ]] || [[ -L "$script_path" ]] ||
+       [[ ! -O "$script_path" ]] ||
+       [[ "$(stat -c '%a' "$script_path" 2>/dev/null)" != "600" ]]; then
+        exit_with_error "Xray安装脚本安全检查失败"
+    fi
+
     # 运行安装脚本带错误处理
     log_info "执行Xray安装脚本..."
     if ! timeout 600 bash "$script_path" install; then
@@ -391,7 +427,7 @@ install_xray() {
     fi
     
     # 清理
-    rm -f "$script_path"
+    cleanup_xray_installer
     
     print_green "Xray安装完成"
 }

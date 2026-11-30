@@ -26,6 +26,8 @@
 
 ## 支持的VPN协议
 
+以下命令只执行与当前仓库版本 SHA-256 一致且通过 Bash 语法检查的脚本；校验失败时不会执行。
+
 ### 1. Hysteria2（推荐新手）
 - **文件**: `hy2.sh`
 - **协议**: Hysteria2
@@ -34,7 +36,12 @@
 - **适用**: 搭建个人VPN首选，特别适合游戏和视频
 
 ```bash
-wget -qO /tmp/hy2.sh https://raw.githubusercontent.com/chugzb/VPN/main/hy2.sh && bash -n /tmp/hy2.sh && bash /tmp/hy2.sh
+(
+  script=$(wget -qO- https://raw.githubusercontent.com/strongzhan/VPN/main/hy2.sh) &&
+  [ "$(printf '%s\n' "$script" | sha256sum)" = "2c8c720c56cc09d7d85a5417cf2c27ae52adbb087de67d3e3af50f7aa4d3533e  -" ] &&
+  bash -n <(printf '%s\n' "$script") &&
+  bash <(printf '%s\n' "$script")
+)
 ```
 
 ### 2. Shadowsocks-Rust（经典稳定）
@@ -45,7 +52,12 @@ wget -qO /tmp/hy2.sh https://raw.githubusercontent.com/chugzb/VPN/main/hy2.sh &&
 - **适用**: 稳定可靠，兼容性好
 
 ```bash
-wget -qO /tmp/ss-rust.sh https://raw.githubusercontent.com/chugzb/VPN/main/ss-rust.sh && bash -n /tmp/ss-rust.sh && bash /tmp/ss-rust.sh
+(
+  script=$(wget -qO- https://raw.githubusercontent.com/strongzhan/VPN/main/ss-rust.sh) &&
+  [ "$(printf '%s\n' "$script" | sha256sum)" = "7dbdc81b737d108b408f0e7ba63199f4efd8115167e7e77c6f172966add2d082  -" ] &&
+  bash -n <(printf '%s\n' "$script") &&
+  bash <(printf '%s\n' "$script")
+)
 ```
 
 ### 3. VLESS Reality（最强隐蔽性）
@@ -56,7 +68,12 @@ wget -qO /tmp/ss-rust.sh https://raw.githubusercontent.com/chugzb/VPN/main/ss-ru
 - **默认端口**: 443
 
 ```bash
-wget -qO /tmp/reality.sh https://raw.githubusercontent.com/chugzb/VPN/main/reality.sh && bash -n /tmp/reality.sh && bash /tmp/reality.sh
+(
+  script=$(wget -qO- https://raw.githubusercontent.com/strongzhan/VPN/main/reality.sh) &&
+  [ "$(printf '%s\n' "$script" | sha256sum)" = "7c70702d30d9687709c0084978735709908fe7c2b4766698a3978f5647a40c61  -" ] &&
+  bash -n <(printf '%s\n' "$script") &&
+  bash <(printf '%s\n' "$script")
+)
 ```
 
 ### 4. VMess WebSocket（CDN加速）
@@ -66,7 +83,12 @@ wget -qO /tmp/reality.sh https://raw.githubusercontent.com/chugzb/VPN/main/reali
 - **优势**: 支持Cloudflare CDN，全球加速
 
 ```bash
-wget -qO /tmp/ws.sh https://raw.githubusercontent.com/chugzb/VPN/main/ws.sh && bash -n /tmp/ws.sh && bash /tmp/ws.sh
+(
+  script=$(wget -qO- https://raw.githubusercontent.com/strongzhan/VPN/main/ws.sh) &&
+  [ "$(printf '%s\n' "$script" | sha256sum)" = "728a477acbdde77cb2a901db4a26a74003c0783d0abee1ba92ba43557bd9e03c  -" ] &&
+  bash -n <(printf '%s\n' "$script") &&
+  bash <(printf '%s\n' "$script")
+)
 ```
 
 ### 5. TCP+WSS 双协议
@@ -75,7 +97,12 @@ wget -qO /tmp/ws.sh https://raw.githubusercontent.com/chugzb/VPN/main/ws.sh && b
 - **特点**: 同时支持两种协议
 
 ```bash
-wget -qO /tmp/tcp-wss.sh https://raw.githubusercontent.com/chugzb/VPN/main/tcp-wss.sh && bash -n /tmp/tcp-wss.sh && bash /tmp/tcp-wss.sh
+(
+  script=$(wget -qO- https://raw.githubusercontent.com/strongzhan/VPN/main/tcp-wss.sh) &&
+  [ "$(printf '%s\n' "$script" | sha256sum)" = "06ef8f5ff3b1537257da0eb32dd89a69729eac269b09bd6f17ac1bd3ec0fd8df  -" ] &&
+  bash -n <(printf '%s\n' "$script") &&
+  bash <(printf '%s\n' "$script")
+)
 ```
 
 ## 辅助脚本
